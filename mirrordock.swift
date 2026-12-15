@@ -185,7 +185,29 @@ enum Icons {
 
 // MARK: - Cursor clamp: keeps the real Dock from hopping onto mirrored displays
 
+/// 2pt-tall bands along the *outer* parts of mirrored displays' bottom edges (CG coords).
+/// Stretches that border another display are left out so the cursor can cross into it.
 var clampRects: [CGRect] = []
+
+func outerBottomBands(_ ids: [CGDirectDisplayID]) -> [CGRect] {
+    var active = [CGDirectDisplayID](repeating: 0, count: 16), n: UInt32 = 0
+    CGGetActiveDisplayList(16, &active, &n)
+    let all = active.prefix(Int(n)).map { ($0, CGDisplayBounds($0)) }
+    var bands: [CGRect] = []
+    for id in ids {
+        let d = CGDisplayBounds(id)
+        var open: [(CGFloat, CGFloat)] = [(d.minX, d.maxX)]
+        for (oid, o) in all where oid != id && abs(o.minY - d.maxY) < 1 {
+            open = open.flatMap { seg -> [(CGFloat, CGFloat)] in
+                let lo = max(seg.0, o.minX), hi = min(seg.1, o.maxX)
+                guard lo < hi else { return [seg] }
+                return [(seg.0, lo), (hi, seg.1)].filter { $0.0 < $0.1 }
+            }
+        }
+        bands += open.map { CGRect(x: $0.0, y: d.maxY - 2, width: $0.1 - $0.0, height: 2) }
+    }
+    return bands
+}
 var clampTap: CFMachPort?
 
 func setClamp(enabled: Bool) {
@@ -199,8 +221,8 @@ func setClamp(enabled: Bool) {
                 return Unmanaged.passUnretained(event)
             }
             var p = event.location
-            for r in clampRects where p.y > r.maxY - 2 && p.x >= r.minX && p.x < r.maxX {
-                p.y = r.maxY - 2
+            for r in clampRects where p.y > r.minY && p.y < r.maxY && p.x >= r.minX && p.x < r.maxX {
+                p.y = r.minY
                 event.location = p
                 CGWarpMouseCursorPosition(p)
                 CGAssociateMouseAndMouseCursorPosition(1)
@@ -879,7 +901,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             panels.values.forEach { $0.orderOut(nil) }
             panels = [:]
             for s in NSScreen.screens where s.displayID != dock { panels[s.displayID] = DockPanel(screen: s) }
-            clampRects = panels.keys.map { CGDisplayBounds($0) }
+            clampRects = outerBottomBands(Array(panels.keys))
             log("real Dock on display \(dock); mirroring on \(panels.keys.sorted())")
         }
 
