@@ -114,7 +114,9 @@ final class DockReader {
             }
             var f = CGRect.zero
             if CFGetTypeID(a[6]) == AXValueGetTypeID() { AXValueGetValue(a[6] as! AXValue, .cgRect, &f) }
-            f.origin.x -= snap.listFrame.minX; f.origin.y -= snap.listFrame.minY
+            // Every tile spans the list vertically; only a launch bounce lifts one. Pin y to the
+            // baseline so a read taken mid-bounce can't leave an icon stuck in the air.
+            f.origin.x -= snap.listFrame.minX; f.origin.y = 0
             let badge = (a[4] as? String).flatMap { $0.isEmpty ? nil : $0 }
             snap.items.append(Item(kind: kind, title: a[1] as? String ?? "", url: a[2] as? URL,
                                    running: (a[3] as? Bool) ?? false, badge: badge,
