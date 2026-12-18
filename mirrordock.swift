@@ -187,7 +187,13 @@ enum Icons {
 
 /// 2pt-tall bands along the *outer* parts of mirrored displays' bottom edges (CG coords).
 /// Stretches that border another display are left out so the cursor can cross into it.
-var clampRects: [CGRect] = []
+/// Read on the tap thread, written on main, so access goes through a lock.
+private let clampLock = NSLock()
+private var _clampRects: [CGRect] = []
+var clampRects: [CGRect] {
+    get { clampLock.lock(); defer { clampLock.unlock() }; return _clampRects }
+    set { clampLock.lock(); _clampRects = newValue; clampLock.unlock() }
+}
 
 func outerBottomBands(_ ids: [CGDirectDisplayID]) -> [CGRect] {
     var active = [CGDirectDisplayID](repeating: 0, count: 16), n: UInt32 = 0
@@ -210,28 +216,40 @@ func outerBottomBands(_ ids: [CGDirectDisplayID]) -> [CGRect] {
 }
 var clampTap: CFMachPort?
 
+/// The tap runs on its own thread so main-thread work (AX reads of the Dock, window
+/// fitting) can never stall the pointer. It only rewrites the event's location: at the
+/// HID level that moves the cursor directly, with none of the hitching that
+/// CGWarpMouseCursorPosition causes when it's called on every event along the edge.
 func setClamp(enabled: Bool) {
     if enabled && clampTap == nil {
-        let mask = [CGEventType.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-            .reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        clampTap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                     eventsOfInterest: mask, callback: { _, type, event, _ in
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let t = clampTap { CGEvent.tapEnable(tap: t, enable: true) }
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            let mask = [CGEventType.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+                .reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+            clampTap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                         eventsOfInterest: mask, callback: { _, type, event, _ in
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let t = clampTap { CGEvent.tapEnable(tap: t, enable: true) }
+                    return Unmanaged.passUnretained(event)
+                }
+                var p = event.location
+                for r in clampRects where p.y > r.minY && p.y < r.maxY && p.x >= r.minX && p.x < r.maxX {
+                    p.y = r.minY
+                    event.location = p
+                    break
+                }
                 return Unmanaged.passUnretained(event)
+            }, userInfo: nil)
+            if let t = clampTap {
+                CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
             }
-            var p = event.location
-            for r in clampRects where p.y > r.minY && p.y < r.maxY && p.x >= r.minX && p.x < r.maxX {
-                p.y = r.minY
-                event.location = p
-                CGWarpMouseCursorPosition(p)
-                CGAssociateMouseAndMouseCursorPosition(1)
-            }
-            return Unmanaged.passUnretained(event)
-        }, userInfo: nil)
-        if let t = clampTap {
-            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
+            ready.signal()
+            if clampTap != nil { CFRunLoopRun() }
         }
+        thread.name = "mirrordock.clamp"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        ready.wait()
     }
     if let t = clampTap { CGEvent.tapEnable(tap: t, enable: enabled) }
 }
