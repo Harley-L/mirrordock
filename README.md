@@ -13,6 +13,9 @@ a live replica of your Dock on every display the real Dock isn't on:
   switching and un-minimizing work exactly like the Dock. Right-click menus are
   mirrored from the real Dock too, including each app's own items, its window
   list, Options, and the Option-key alternates (Hide Others, Force Quit).
+- **Stacks.** Folders set to *Fan* open as the Dock's own fan: same arc, spacing,
+  Quick Look previews and "N More in Finder", sized for that display. Sort order
+  and *Display as* follow the Dock's settings. (Grid and List open as a menu.)
 - **Windows fit.** Windows that are tiled, filled or stretched to the bottom of
   a mirrored display are resized to stop at the replica, the way macOS does for
   the real Dock.
@@ -20,7 +23,7 @@ a live replica of your Dock on every display the real Dock isn't on:
   mirrored displays, so the real Dock never hops across.
 - **Automatic.** With a single display it goes fully dormant (no event taps, no
   timers, no windows) and comes back when you plug a monitor in.
-- **Cheap.** Event-driven. ~0.1% CPU when idle, ~27 MB of memory.
+- **Cheap.** Event-driven. ~0.1% CPU when idle, ~20 MB of memory (~35 MB once a fan has been opened).
 
 ## Install
 

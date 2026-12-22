@@ -4,6 +4,7 @@
 // real Dock item), and cheap (event-driven; fully dormant with a single display).
 import AppKit
 import ApplicationServices
+import QuickLookThumbnailing
 
 func log(_ s: String) { FileHandle.standardError.write("mirrordock: \(s)\n".data(using: .utf8)!) }
 
@@ -21,6 +22,10 @@ func display(containing r: CGRect) -> CGDirectDisplayID? {
 
 /// Height of the primary screen; converts between AppKit (bottom-left) and CG/AX (top-left) coordinates.
 var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
+
+/// Launching, opening and pressing real Dock items can block for a while, so they never run on the main thread.
+let actionQueue = DispatchQueue(label: "local.mirrordock.actions", qos: .userInteractive)
+func openAsync(_ u: URL) { actionQueue.async { NSWorkspace.shared.open(u) } }
 
 // MARK: - Live Dock snapshot via Accessibility
 
@@ -95,11 +100,13 @@ final class DockReader {
               let kids = v as? [AXUIElement],
               let list = kids.first(where: { str($0, kAXRoleAttribute) == kAXListRole }) else { return nil }
         var snap = Snapshot()
-        if AXUIElementCopyAttributeValue(list, "AXFrame" as CFString, &v) == .success, let v {
-            AXValueGetValue(v as! AXValue, .cgRect, &snap.listFrame)
+        // A fresh variable per call: these functions overwrite the out-parameter without releasing what was in it.
+        var frameRef: AnyObject?, childrenRef: AnyObject?
+        if AXUIElementCopyAttributeValue(list, "AXFrame" as CFString, &frameRef) == .success, let frameRef {
+            AXValueGetValue(frameRef as! AXValue, .cgRect, &snap.listFrame)
         }
-        guard AXUIElementCopyAttributeValue(list, kAXChildrenAttribute as CFString, &v) == .success,
-              let children = v as? [AXUIElement] else { return nil }
+        guard AXUIElementCopyAttributeValue(list, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else { return nil }
         snap.items.reserveCapacity(children.count)
         for c in children {
             var vals: CFArray?
@@ -157,12 +164,22 @@ enum Icons {
     static func file(_ path: String, size: CGFloat) -> NSImage {
         bitmap(path, size: size) { NSWorkspace.shared.icon(forFile: path) }
     }
-    static func trash(full: Bool, size: CGFloat) -> NSImage {
-        bitmap(full ? "#trashfull" : "#trash", size: size) {
+    /// The Dock's own artwork. Names ending in "2" are the dark variants.
+    static func dockArt(_ name: String, dark: Bool, size: CGFloat) -> NSImage? {
+        let n = dark ? name + "2" : name, dir = "/System/Library/CoreServices/Dock.app/Contents/Resources/"
+        guard cache["#\(n)@\(size)"] != nil || FileManager.default.fileExists(atPath: dir + n + "@2x.png") else { return nil }
+        return bitmap("#" + n, size: size) { NSImage(contentsOfFile: dir + n + "@2x.png") ?? NSImage() }
+    }
+    static func trash(full: Bool, dark: Bool, size: CGFloat) -> NSImage {
+        dockArt(full ? "s-trashfull" : "s-trashempty", dark: dark, size: size) ?? bitmap(full ? "#trashfull" : "#trash", size: size) {
             NSImage(named: full ? NSImage.trashFullName : NSImage.trashEmptyName) ?? NSWorkspace.shared.icon(for: .folder)
         }
     }
+    /// The Dock publishes its own Trash state. Reading ~/.Trash needs Full Disk Access, so that's only a fallback.
     static func trashFull() -> Bool {
+        let dock = "com.apple.dock" as CFString
+        CFPreferencesAppSynchronize(dock)
+        if let v = CFPreferencesCopyAppValue("trash-full" as CFString, dock) as? NSNumber { return v.boolValue }
         guard let d = opendir(NSHomeDirectory() + "/.Trash") else { return false }
         defer { closedir(d) }
         while let e = readdir(d) {
@@ -173,15 +190,75 @@ enum Icons {
     }
     static func purge() { cache.removeAll(keepingCapacity: true) }
 
-    /// Newest items in a folder by date added, like a Dock stack.
-    static func recent(in folder: URL, limit: Int) -> [URL] {
-        let keys: [URLResourceKey] = [.addedToDirectoryDateKey, .creationDateKey]
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys,
-                                                                       options: [.skipsHiddenFiles]) else { return [] }
-        func d(_ u: URL) -> Date {
-            let r = try? u.resourceValues(forKeys: Set(keys)); return r?.addedToDirectoryDate ?? r?.creationDate ?? .distantPast
+    /// Quick Look preview in icon style, as the Dock shows in stacks. Returns what is available now (cached
+    /// preview or plain file icon) and calls `ready` later if a real preview turns up.
+    static func preview(_ url: URL, size: CGFloat, ready: @escaping (NSImage) -> Void) -> NSImage {
+        let stamp = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970 ?? 0
+        let key = "ql:\(url.path):\(stamp)@\(size)"
+        if let i = cache[key] { return i }
+        let req = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: size, height: size), scale: scale, representationTypes: .thumbnail)
+        req.iconMode = true
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: req) { rep, _ in
+            guard let cg = rep?.cgImage else { return }
+            DispatchQueue.main.async {
+                // Centre in a square so every caller can treat it like an icon.
+                let img = bitmap(key, size: size) {
+                    NSImage(size: NSSize(width: size, height: size), flipped: false) { r in
+                        let k = min(r.width / CGFloat(cg.width), r.height / CGFloat(cg.height))
+                        let w = CGFloat(cg.width) * k, h = CGFloat(cg.height) * k
+                        NSGraphicsContext.current?.cgContext.draw(cg, in: CGRect(x: (r.width - w) / 2, y: (r.height - h) / 2, width: w, height: h))
+                        return true
+                    }
+                }
+                ready(img)
+            }
         }
-        return Array(urls.map { ($0, d($0)) }.sorted { $0.1 > $1.1 }.prefix(limit).map(\.0))
+        return file(url.path, size: size)
+    }
+}
+
+// MARK: - Stack settings and contents
+
+/// The Dock's per-folder options (Sort by / Display as / View content as).
+struct StackPrefs {
+    var arrangement = 2     // 1 name, 2 date added, 3 date modified, 4 date created, 5 kind
+    var asFolder = false
+    var view = 0            // 0 automatic, 1 fan, 2 grid, 3 list
+
+    init(_ folder: URL) {
+        let others = CFPreferencesCopyAppValue("persistent-others" as CFString, "com.apple.dock" as CFString) as? [[String: Any]] ?? []
+        for o in others {
+            guard let d = o["tile-data"] as? [String: Any], let f = d["file-data"] as? [String: Any],
+                  let str = f["_CFURLString"] as? String,
+                  (str.hasPrefix("file:") ? URL(string: str) : URL(fileURLWithPath: str))?.standardizedFileURL.path == folder.standardizedFileURL.path
+            else { continue }
+            func n(_ k: String, _ def: Int) -> Int { (d[k] as? NSNumber)?.intValue ?? def }
+            arrangement = n("arrangement", 2); asFolder = n("displayas", 0) == 1; view = n("showas", 0)
+            return
+        }
+    }
+
+    func contents(of folder: URL) -> [URL] {
+        let keys: Set<URLResourceKey> = [.addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey, .localizedTypeDescriptionKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
+                                                                       options: [.skipsHiddenFiles]) else { return [] }
+        func byName(_ a: URL, _ b: URL) -> Bool { a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending }
+        if arrangement == 1 { return urls.sorted(by: byName) }
+        let vals = urls.map { ($0, try? $0.resourceValues(forKeys: keys)) }
+        if arrangement == 5 {
+            return vals.sorted {
+                let c = ($0.1?.localizedTypeDescription ?? "").localizedStandardCompare($1.1?.localizedTypeDescription ?? "")
+                return c == .orderedSame ? byName($0.0, $1.0) : c == .orderedAscending
+            }.map(\.0)
+        }
+        return vals.map { u, r -> (URL, Date) in
+            let d = switch arrangement {
+                case 3: r?.contentModificationDate
+                case 4: r?.creationDate
+                default: r?.addedToDirectoryDate ?? r?.creationDate
+            }
+            return (u, d ?? .distantPast)
+        }.sorted { $0.1 > $1.1 }.map(\.0)
     }
 }
 
@@ -429,7 +506,11 @@ final class TileView: NSView {
     var trashFull: Bool
     let iconSize: CGFloat
     var pressed = false { didSet { if pressed != oldValue { needsDisplay = true } } }
-    private var stackIcons: [NSImage] = []
+    private var stackIcons: [NSImage] = []      // newest first
+    private var stackIsPile = false, stackGeneration = 0, reloadPending = false
+    private var watcher: DispatchSourceFileSystemObject?
+    private var hovering = false, prepared: FanPanel?
+    var stackOpen = false { didSet { needsDisplay = true } }
 
     init(item: Item, trashFull: Bool, iconSize: CGFloat) {
         self.item = item; self.trashFull = trashFull; self.iconSize = iconSize
@@ -437,11 +518,45 @@ final class TileView: NSView {
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
-        if item.kind == .folder, let u = item.url {
-            let s = iconSize * 0.92
-            stackIcons = Icons.recent(in: u, limit: 3).reversed().map { Icons.file($0.path, size: s) }
-            if stackIcons.isEmpty { stackIcons = [Icons.file(u.path, size: s)] }
+        if item.kind == .folder, let u = item.url { reloadStack(); watch(u) }
+    }
+    deinit { watcher?.cancel() }
+
+    var dark: Bool { effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
+
+    /// Newest item in front, the next ones peeking out above it. Smaller Docks show fewer, like the real one.
+    private func reloadStack() {
+        guard let u = item.url else { return }
+        let prefs = StackPrefs(u), n = iconSize < 32 ? 1 : iconSize < 48 ? 2 : 3
+        let urls = prefs.asFolder ? [] : Array(prefs.contents(of: u).prefix(n))
+        stackGeneration += 1
+        prepared = nil      // built from the old contents
+        let gen = stackGeneration
+        needsDisplay = true
+        guard !urls.isEmpty else { stackIcons = [Icons.file(u.path, size: iconSize)]; stackIsPile = false; return }
+        stackIsPile = true
+        stackIcons = urls.enumerated().map { i, f in
+            Icons.preview(f, size: iconSize) { [weak self] img in
+                guard let self, self.stackGeneration == gen else { return }
+                self.stackIcons[i] = img; self.needsDisplay = true
+            }
         }
+    }
+
+    /// Redraws the pile when the folder's contents change.
+    private func watch(_ u: URL) {
+        let fd = open(u.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let w = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
+        w.setEventHandler { [weak self] in
+            guard let self, !self.reloadPending else { return }
+            self.reloadPending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.reloadPending = false; self?.reloadStack() }
+        }
+        w.setCancelHandler { close(fd) }
+        w.resume()
+        watcher = w
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -465,11 +580,15 @@ final class TileView: NSView {
         }
         switch item.kind {
         case .folder:
-            let inner = r.insetBy(dx: r.width * 0.04, dy: r.width * 0.04)
-            for (i, img) in stackIcons.enumerated() {
-                put(img, inner.offsetBy(dx: 0, dy: -CGFloat(stackIcons.count - 1 - i) * r.height * 0.05))
+            if stackOpen, let arrow = Icons.dockArt("s-pileArrow", dark: dark, size: iconSize) { put(arrow, r); break }
+            if !stackIsPile { stackIcons.first.map { put($0, r) }; break }
+            // The Dock's own layout, on a 128-unit canvas: each older item is inset 6 and raised 18 more.
+            let u = r.width / 128
+            for (i, img) in stackIcons.enumerated().reversed() {
+                let inset = CGFloat(i + 1) * 6, side = 128 - inset * 2, up = CGFloat(i) * 18
+                put(img, NSRect(x: r.minX + inset * u, y: r.maxY - (up + side) * u, width: side * u, height: side * u))
             }
-        case .trash: put(Icons.trash(full: trashFull, size: iconSize), r)
+        case .trash: put(Icons.trash(full: trashFull, dark: dark, size: iconSize), r)
         default: if let u = item.url { put(Icons.file(u.path, size: iconSize), r) }
         }
         if pressed {
@@ -506,8 +625,14 @@ final class TileView: NSView {
     override func mouseEntered(with e: NSEvent) {
         guard let w = window, !item.title.isEmpty else { return }
         label.show(item.title, above: w.convertToScreen(convert(bounds, to: nil)))
+        guard item.kind == .folder else { return }
+        hovering = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+            guard let self, self.hovering, !self.stackOpen, self.prepared == nil else { return }
+            self.prepared = self.makeFan()
+        }
     }
-    override func mouseExited(with e: NSEvent) { label.orderOut(nil); pressed = false }
+    override func mouseExited(with e: NSEvent) { label.orderOut(nil); pressed = false; hovering = false; prepared = nil }
     override func mouseDown(with e: NSEvent) {
         if e.modifierFlags.contains(.control) { rightMouseDown(with: e); return }
         pressed = true
@@ -529,11 +654,27 @@ final class TileView: NSView {
         return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == u }
     }
 
+    /// Builds the fan without showing it (done on hover, so a click only has to animate). Nil if this folder uses a menu.
+    private func makeFan() -> FanPanel? {
+        guard let folder = item.url, let w = window, let screen = w.screen else { return nil }
+        let prefs = StackPrefs(folder)
+        guard prefs.view <= 1 else { return nil }
+        let icon = w.convertToScreen(convert(iconRect, to: nil)), fits = FanPanel.capacity(screen: screen, tileTop: icon.maxY)
+        let all = prefs.contents(of: folder)
+        // "Automatic" uses a fan only when everything fits.
+        guard fits >= 2, prefs.view == 1 || all.count + 1 <= fits else { return nil }
+        return FanPanel(folder: folder, items: all, capacity: fits, from: icon, on: screen, tile: self)
+    }
+
     private func showStack() {
         guard let folder = item.url else { return }
         label.orderOut(nil)
+        let ready = prepared
+        prepared = nil
+        if let fan = ready ?? makeFan() { fan.present(); return }
+        let all = StackPrefs(folder).contents(of: folder)
         let m = NSMenu()
-        for u in Icons.recent(in: folder, limit: 25) {
+        for u in all.prefix(25) {
             let mi = m.addItem(withTitle: FileManager.default.displayName(atPath: u.path), action: #selector(openURL(_:)), keyEquivalent: "")
             mi.target = self; mi.representedObject = u
             mi.image = Icons.file(u.path, size: 32)
@@ -563,7 +704,7 @@ final class TileView: NSView {
         guard let pick = s.representedObject as? DockMenu.Pick else { return }
         let element = item.element
         // Let our menu finish closing before driving the real one.
-        DispatchQueue.main.async { DockMenu.press(element, pick) }
+        DispatchQueue.main.async { actionQueue.async { DockMenu.press(element, pick) } }
     }
 
     private func fallbackMenu(_ e: NSEvent) {
@@ -591,17 +732,291 @@ final class TileView: NSView {
         }
         NSMenu.popUpContextMenu(m, with: e, for: self)
     }
-    @objc func openURL(_ s: NSMenuItem) { if let u = s.representedObject as? URL { NSWorkspace.shared.open(u) } }
+    @objc func openURL(_ s: NSMenuItem) { if let u = s.representedObject as? URL { openAsync(u) } }
     /// Delegates to the real Dock item, so behaviour (launch, activate, unminimize) is identical.
     @objc func press() {
-        if AXUIElementPerformAction(item.element, kAXPressAction as CFString) != .success, let u = item.url {
-            NSWorkspace.shared.open(u)
+        let element = item.element, url = item.url
+        actionQueue.async {
+            if AXUIElementPerformAction(element, kAXPressAction as CFString) != .success, let url { NSWorkspace.shared.open(url) }
         }
     }
     @objc func toggleHide() { guard let a = runningApp else { return }; if a.isHidden { a.unhide() } else { a.hide() } }
     @objc func quit() { runningApp?.terminate() }
     @objc func forceQuit() { runningApp?.forceTerminate() }
     @objc func reveal() { if let u = item.url { NSWorkspace.shared.activateFileViewerSelecting([u]) } }
+}
+
+// MARK: - Fan (the Dock's "View content as: Fan")
+
+/// One fanned item: icon, soft shadow and name capsule. The whole view tilts along the arc.
+final class FanItemView: NSView, NSDraggingSource {
+    let url: URL            // what a click opens (the folder itself for the "in Finder" item)
+    let isFinderItem: Bool
+    private let shadowView = NSImageView(), iconView = NSImageView()
+    private var disc: NSView?
+    private let capsule: NSView
+    private weak var panel: FanPanel?
+    private var downAt: NSPoint?
+    private static let shadowArt = NSImage(contentsOfFile: "/System/Library/CoreServices/Dock.app/Contents/Resources/stackitemshadow.png")
+    private static let finderArt: NSImage? = {
+        let art = NSImage(contentsOfFile: "/System/Library/CoreServices/Dock.app/Contents/Resources/openinfinder@2x.png")
+            ?? NSImage(systemSymbolName: "arrowshape.turn.up.right.circle", accessibilityDescription: nil)
+        art?.size = NSSize(width: side, height: side); art?.isTemplate = true
+        return art
+    }()
+    static let side: CGFloat = 64, textGap: CGFloat = 5, inset: CGFloat = 13, maxText: CGFloat = 500
+
+    /// The name, drawn once. Live text would be re-rasterised at a new size on every animation frame, and
+    /// CoreGraphics keeps all those glyph bitmaps in a process-wide cache (tens of MB) that is never given back.
+    private static func textImage(_ title: String) -> NSImage {
+        let style = NSMutableParagraphStyle(); style.lineBreakMode = .byTruncatingMiddle
+        let str = NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.black,
+                                                                 .paragraphStyle: style])
+        let full = str.size(), size = NSSize(width: min(maxText, ceil(full.width)), height: ceil(full.height))
+        let img = NSImage(size: size)
+        if let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(ceil(size.width * Icons.scale)), pixelsHigh: Int(ceil(size.height * Icons.scale)),
+                                      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) {
+            rep.size = size
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            str.draw(with: NSRect(origin: .zero, size: size), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+            NSGraphicsContext.restoreGraphicsState()
+            img.addRepresentation(rep)
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    static func glass(_ content: NSView, radius: CGFloat) -> NSView {
+        if #available(macOS 26.0, *) {
+            let g = NSGlassEffectView(); g.cornerRadius = radius; g.contentView = content; return g
+        }
+        let v = NSVisualEffectView(); v.material = .hudWindow; v.state = .active; v.wantsLayer = true
+        v.layer?.cornerRadius = radius; v.layer?.masksToBounds = true; v.addSubview(content); return v
+    }
+
+    init(url: URL, title: String, isFinderItem: Bool, panel: FanPanel) {
+        self.url = url; self.isFinderItem = isFinderItem; self.panel = panel
+        let text = Self.textImage(title), h = Self.inset * 2
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: text.size.width + h, height: h))
+        let name = NSImageView(frame: NSRect(x: Self.inset, y: round((h - text.size.height) / 2), width: text.size.width, height: text.size.height))
+        name.image = text; name.contentTintColor = .labelColor; name.imageScaling = .scaleAxesIndependently
+        content.addSubview(name)
+        capsule = Self.glass(content, radius: Self.inset)
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        wantsLayer = true
+        clipsToBounds = false
+
+        let sh = Self.side * 1.5
+        shadowView.frame = NSRect(x: (Self.side - sh) / 2, y: (Self.side - sh) / 2 - 15, width: sh, height: sh)
+        shadowView.image = Self.shadowArt
+        shadowView.imageScaling = .scaleAxesIndependently
+        shadowView.alphaValue = 0.4
+        iconView.frame = bounds
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        if isFinderItem {
+            let d = glassDisc(); disc = d; addSubview(d)
+            iconView.image = Self.finderArt; iconView.contentTintColor = .labelColor
+        } else {
+            addSubview(shadowView)
+            iconView.image = Icons.preview(url, size: Self.side) { [weak self] in self?.iconView.image = $0 }
+        }
+        addSubview(iconView)
+        capsule.frame = NSRect(x: -Self.textGap - content.frame.width, y: (Self.side - h) / 2, width: content.frame.width, height: h)
+        addSubview(capsule)
+        setAccessibilityElement(true); setAccessibilityRole(.button); setAccessibilityLabel(title)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func glassDisc() -> NSView {
+        let d = Self.glass(NSView(), radius: 28); d.frame = NSRect(x: 4, y: 4, width: 56, height: 56); return d
+    }
+    override func accessibilityPerformPress() -> Bool { panel?.choose(self, reveal: false); return true }
+
+    var labelAlpha: CGFloat { get { capsule.alphaValue } set { capsule.alphaValue = newValue } }
+
+    /// Icons and capsules are both clickable; the capsule lies outside `bounds`.
+    override func hitTest(_ p: NSPoint) -> NSView? {
+        let q = superview.map { convert(p, from: $0) } ?? p
+        return bounds.contains(q) || capsule.frame.contains(q) ? self : nil
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with e: NSEvent) { downAt = e.locationInWindow; iconView.alphaValue = 0.6 }
+    override func mouseUp(with e: NSEvent) {
+        iconView.alphaValue = 1
+        guard downAt != nil, let sv = superview else { return }
+        downAt = nil
+        guard hitTest(sv.convert(e.locationInWindow, from: nil)) != nil else { return }
+        panel?.choose(self, reveal: e.modifierFlags.contains(.command))
+    }
+    override func mouseDragged(with e: NSEvent) {
+        guard !isFinderItem, let d = downAt, hypot(e.locationInWindow.x - d.x, e.locationInWindow.y - d.y) > 4 else { return }
+        downAt = nil; iconView.alphaValue = 1
+        let i = NSDraggingItem(pasteboardWriter: url as NSURL)
+        i.setDraggingFrame(bounds, contents: iconView.image)
+        beginDraggingSession(with: [i], event: e, source: self)
+    }
+    func draggingSession(_ s: NSDraggingSession, sourceOperationMaskFor c: NSDraggingContext) -> NSDragOperation {
+        c == .outsideApplication ? [.copy, .move, .link, .generic, .delete] : []
+    }
+    func draggingSession(_ s: NSDraggingSession, willBeginAt p: NSPoint) { panel?.ignoresMouseEvents = true }
+    func draggingSession(_ s: NSDraggingSession, endedAt p: NSPoint, operation: NSDragOperation) { panel?.dismiss() }
+}
+
+/// Items sit 64pt apart on a circle of radius 3000 that leaves the tile vertically and leans right,
+/// each tilted to match: the same construction (and constants) as the real Dock.
+final class FanPanel: NSPanel {
+    static var current: FanPanel?
+    private static let radius: CGFloat = 3000, step: CGFloat = 64, first: CGFloat = 78, base: CGFloat = 11
+
+    private var views: [FanItemView] = []       // bottom to top
+    private let highlight = NSView()
+    private var selected: Int?
+    private weak var tile: TileView?
+    private let folder: URL
+    private let icon: NSRect                    // the tile's icon, in panel coordinates
+    private var link: CADisplayLink?
+    private var startTime: CFTimeInterval = 0
+    private var opening = true, closing = false
+    private var monitor: Any?
+
+    /// How many items, including "in Finder", fit above the Dock.
+    static func capacity(screen: NSScreen, tileTop: CGFloat) -> Int {
+        Int(((screen.visibleFrame.maxY - tileTop) * 0.8).rounded(.down) / step)
+    }
+
+    init(folder: URL, items: [URL], capacity: Int, from icon: NSRect, on screen: NSScreen, tile: TileView) {
+        self.folder = folder; self.tile = tile
+        self.icon = icon.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+        super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isOpaque = false; hasShadow = false
+        backgroundColor = NSColor(white: 0, alpha: 0.005)   // just enough to catch the click that dismisses the fan
+        level = NSWindow.Level(rawValue: dockLevel.rawValue + 1)
+        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .transient]
+        isReleasedWhenClosed = false
+        animationBehavior = .none
+        let root = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
+        root.wantsLayer = true
+        contentView = root
+
+        highlight.wantsLayer = true
+        highlight.layer?.cornerRadius = 6
+        highlight.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.25).cgColor
+        highlight.frame = NSRect(x: 0, y: 0, width: FanItemView.side + 4, height: FanItemView.side + 4)
+        highlight.isHidden = true
+        root.addSubview(highlight)
+
+        let shown = items.prefix(items.count + 1 <= capacity ? items.count : capacity - 1)
+        views = shown.map { FanItemView(url: $0, title: FileManager.default.displayName(atPath: $0.path), isFinderItem: false, panel: self) }
+        let rest = items.count - shown.count
+        let more = rest == 0 ? "Open in Finder" : "\(NumberFormatter.localizedString(from: rest as NSNumber, number: .decimal)) More in Finder"
+        views.append(FanItemView(url: folder, title: more, isFinderItem: true, panel: self))
+        views.reversed().forEach { root.addSubview($0) }    // nearest item on top
+        pose(0)
+    }
+
+    override var canBecomeKey: Bool { true }
+
+    func present() {
+        FanPanel.current?.finish()
+        FanPanel.current = self
+        tile?.stackOpen = true
+        makeKeyAndOrderFront(nil)
+        // Clicks on this screen reach the panel; this covers every other window and display.
+        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in self?.dismiss() }
+        animate(opening: true)
+    }
+
+    /// 0 = piled on the tile, 1 = fully fanned.
+    private func pose(_ t: CGFloat) {
+        let side = FanItemView.side, x0 = icon.midX.rounded(.down)
+        for (i, v) in views.enumerated() {
+            let h = (Self.first + CGFloat(i) * Self.step) * t
+            let dx = Self.radius - (Self.radius * Self.radius - h * h).squareRoot().rounded(.down)
+            let scale = icon.width / side + (1 - icon.width / side) * t
+            v.frameCenterRotation = 0
+            v.setFrameSize(NSSize(width: side * scale, height: side * scale))
+            v.setBoundsSize(NSSize(width: side, height: side))
+            v.setFrameOrigin(NSPoint(x: x0 + dx - side * scale / 2, y: icon.midY - Self.base * t + h - side * scale / 2))
+            v.frameCenterRotation = -atan(h / (Self.radius - dx)) * 180 / .pi
+            v.labelAlpha = t
+        }
+    }
+
+    private func animate(opening o: Bool) {
+        opening = o
+        link?.invalidate(); link = nil
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { pose(o ? 1 : 0); if !o { finish() }; return }
+        startTime = 0       // the clock starts on the first frame, so a slow start never skips part of the motion
+        let l = contentView!.displayLink(target: self, selector: #selector(frameTick))
+        l.add(to: .main, forMode: .common)
+        link = l
+    }
+
+    @objc private func frameTick() {
+        let now = CACurrentMediaTime()
+        if startTime == 0 { startTime = now }
+        let p = min(1, (now - startTime) / 0.25)
+        let eased = CGFloat(p * p * (3 - 2 * p))
+        pose(opening ? eased : 1 - eased)
+        guard p >= 1 else { return }
+        link?.invalidate(); link = nil
+        if !opening { finish() }
+    }
+
+    func dismiss() {
+        guard !closing else { return }
+        closing = true
+        ignoresMouseEvents = true       // the next click belongs to whatever is underneath
+        highlight.isHidden = true
+        animate(opening: false)
+    }
+
+    /// Tears down immediately.
+    func finish() {
+        closing = true
+        link?.invalidate(); link = nil
+        if let m = monitor { NSEvent.removeMonitor(m) }
+        monitor = nil
+        tile?.stackOpen = false
+        orderOut(nil)
+        if FanPanel.current === self { FanPanel.current = nil }
+    }
+
+    func choose(_ v: FanItemView, reveal: Bool) {
+        guard !closing else { return }
+        dismiss()
+        let url = v.url
+        if reveal && !v.isFinderItem { actionQueue.async { NSWorkspace.shared.activateFileViewerSelecting([url]) } } else { openAsync(url) }
+    }
+
+    override func mouseDown(with e: NSEvent) { dismiss() }
+    override func rightMouseDown(with e: NSEvent) { dismiss() }
+    override func resignKey() { super.resignKey(); if isVisible { dismiss() } }
+
+    override func keyDown(with e: NSEvent) {
+        switch e.keyCode {
+        case 53: dismiss()                                                              // esc
+        case 126: select(min((selected ?? -1) + 1, views.count - 1))                    // up
+        case 125: select(max((selected ?? 1) - 1, 0))                                   // down
+        case 36, 76: if let s = selected { choose(views[s], reveal: e.modifierFlags.contains(.command)) }   // return
+        default: break
+        }
+    }
+
+    private func select(_ i: Int) {
+        guard link == nil else { return }
+        selected = i
+        let v = views[i], r = v.frameCenterRotation
+        v.frameCenterRotation = 0
+        let c = NSPoint(x: v.frame.midX, y: v.frame.midY)
+        v.frameCenterRotation = r
+        highlight.frameCenterRotation = 0
+        highlight.setFrameOrigin(NSPoint(x: c.x - highlight.frame.width / 2, y: c.y - highlight.frame.height / 2))
+        highlight.frameCenterRotation = r
+        highlight.isHidden = false
+    }
 }
 
 // MARK: - Real Dock menus (mirrored via Accessibility)
@@ -888,6 +1303,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         setClamp(enabled: false); clampRects = []
         panels.values.forEach { $0.orderOut(nil) }; panels = [:]
         label.orderOut(nil)
+        FanPanel.current?.finish()
         Icons.purge()
         realDock = nil; lastLayout = ""; lastState = ""; lastScreens = ""
         log("dormant (single display)")
