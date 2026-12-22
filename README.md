@@ -18,7 +18,7 @@ a live replica of your Dock on every display the real Dock isn't on:
   and *Display as* follow the Dock's settings. (Grid and List open as a menu.)
 - **Windows fit.** Windows that are tiled, filled or stretched to the bottom of
   a mirrored display are resized to stop at the replica, the way macOS does for
-  the real Dock.
+  the real Dock. That includes terminals, which round their size to whole rows.
 - **The real Dock stays put.** The pointer is held 2 pt above the bottom edge of
   mirrored displays, so the real Dock never hops across.
 - **Automatic.** With a single display it goes fully dormant (no event taps, no

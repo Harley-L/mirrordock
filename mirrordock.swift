@@ -347,7 +347,7 @@ final class WindowFitter {
     var zones: [Zone] = [] { didSet { if active { sweep() } } }
     private var active = false
     private var observers: [pid_t: AXObserver] = [:]
-    private var pending: [AXUIElement] = []
+    private var pending: [(window: AXUIElement, resized: Bool)] = []
     private var flushScheduled = false
     private var wsTokens: [NSObjectProtocol] = []
     private let ownPid = ProcessInfo.processInfo.processIdentifier
@@ -365,6 +365,16 @@ final class WindowFitter {
             nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
                 if let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { self?.detach(a.processIdentifier) }
             },
+            // Catches apps that turned regular after launch, and windows whose events never arrived.
+            nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+                guard let self, let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      a.activationPolicy == .regular else { return }
+                if self.observers[a.processIdentifier] == nil { self.attach(a.processIdentifier) } else { self.sweep(a.processIdentifier) }
+            },
+            // AX only lists windows on the current Space, so check again after switching.
+            nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self?.sweep() }
+            },
         ]
         sweep()
     }
@@ -378,20 +388,28 @@ final class WindowFitter {
         pending = []
     }
 
-    private func attach(_ pid: pid_t) {
-        guard pid != ownPid, observers[pid] == nil else { return }
+    private func attach(_ pid: pid_t, triesLeft: Int = 10) {
+        guard active, pid != ownPid, observers[pid] == nil else { return }
         var obs: AXObserver?
-        guard AXObserverCreate(pid, { _, element, _, refcon in
-            Unmanaged<WindowFitter>.fromOpaque(refcon!).takeUnretainedValue().enqueue(element)
+        guard AXObserverCreate(pid, { _, element, name, refcon in
+            Unmanaged<WindowFitter>.fromOpaque(refcon!).takeUnretainedValue()
+                .enqueue(element, resized: (name as String) != kAXWindowMovedNotification)
         }, &obs) == .success, let obs else { return }
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.2)
         let me = Unmanaged.passUnretained(self).toOpaque()
         for n in [kAXWindowCreatedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification] {
-            AXObserverAddNotification(obs, appEl, n as CFString, me)
+            if AXObserverAddNotification(obs, appEl, n as CFString, me) == .cannotComplete {
+                // Still launching: registering now would silently miss every later window event.
+                if triesLeft > 0, NSRunningApplication(processIdentifier: pid)?.isTerminated == false {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.attach(pid, triesLeft: triesLeft - 1) }
+                }
+                return
+            }
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
         observers[pid] = obs
+        sweep(pid)      // windows that opened before we were listening
     }
 
     private func detach(_ pid: pid_t) {
@@ -400,8 +418,10 @@ final class WindowFitter {
     }
 
     /// Coalesces bursts (live drags fire dozens of events/sec) into one pass after the mouse is released.
-    private func enqueue(_ w: AXUIElement) {
-        if !pending.contains(where: { CFEqual($0, w) }) { pending.append(w) }
+    private func enqueue(_ w: AXUIElement, resized: Bool) {
+        if let i = pending.firstIndex(where: { CFEqual($0.window, w) }) {
+            if resized { pending[i].resized = true }
+        } else { pending.append((w, resized)) }
         scheduleFlush(after: 0.12)
     }
     private func scheduleFlush(after d: Double) {
@@ -412,35 +432,44 @@ final class WindowFitter {
             self.flushScheduled = false
             if NSEvent.pressedMouseButtons != 0 { self.scheduleFlush(after: 0.1); return }
             let batch = self.pending; self.pending = []
-            batch.forEach(self.fit)
+            batch.forEach { self.fit($0.window, resized: $0.resized) }
         }
     }
 
-    private func sweep() {
-        guard !zones.isEmpty else { return }
-        for pid in observers.keys {
-            var v: AnyObject?
-            let appEl = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appEl, 0.2)
-            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &v) == .success,
-               let wins = v as? [AXUIElement] { wins.forEach(fit) }
-        }
+    private func sweep() { observers.keys.forEach(sweep) }
+
+    private func sweep(_ pid: pid_t) {
+        guard active, !zones.isEmpty else { return }
+        var v: AnyObject?
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.2)
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &v) == .success,
+           let wins = v as? [AXUIElement] { wins.forEach { fit($0, resized: false) } }
     }
 
     private static let fitAttrs = [kAXPositionAttribute, kAXSizeAttribute, kAXSubroleAttribute, "AXFullScreen"] as CFArray
 
-    private func fit(_ w: AXUIElement) {
-        guard !zones.isEmpty else { return }
+    private func frame(of w: AXUIElement) -> CGRect? {
         var vals: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(w, Self.fitAttrs, [], &vals) == .success,
               let a = vals as? [AnyObject], a.count == 4,
               (a[2] as? String) == (kAXStandardWindowSubrole as String),
               (a[3] as? Bool) != true,
-              CFGetTypeID(a[0]) == AXValueGetTypeID(), CFGetTypeID(a[1]) == AXValueGetTypeID() else { return }
+              CFGetTypeID(a[0]) == AXValueGetTypeID(), CFGetTypeID(a[1]) == AXValueGetTypeID() else { return nil }
         var p = CGPoint.zero, s = CGSize.zero
         AXValueGetValue(a[0] as! AXValue, .cgPoint, &p)
         AXValueGetValue(a[1] as! AXValue, .cgSize, &s)
-        let f = CGRect(origin: p, size: s)
+        return CGRect(origin: p, size: s)
+    }
+
+    private func setHeight(_ w: AXUIElement, _ width: CGFloat, _ height: CGFloat) {
+        var s = CGSize(width: width, height: height)
+        if let v = AXValueCreate(.cgSize, &s) { AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, v) }
+    }
+
+    /// `resized`: the window was created or resized, as opposed to only moved.
+    private func fit(_ w: AXUIElement, resized: Bool) {
+        guard !zones.isEmpty, let f = frame(of: w) else { return }
         guard let z = zones.first(where: { f.midX >= $0.bounds.minX && f.midX < $0.bounds.maxX
                                             && f.minY >= $0.bounds.minY - 1 && f.minY < $0.bounds.maxY }),
               z.reserve > 0 else { return }
@@ -448,26 +477,58 @@ final class WindowFitter {
         let H = z.bottom - z.top
         func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) <= 1.5 }
         let yGrid = [z.top, z.top + H / 2, z.bottom], xGrid = [z.bounds.minX, z.bounds.midX, z.bounds.maxX]
+        // Terminals and other grid-based apps round their size to whole character cells, so their far edges
+        // land several points off the tile lines. Kept below half the reserve so that an already
+        // re-tiled half can't be mistaken for an untouched one and shrunk again.
+        let slack = min(36, z.reserve * 0.4)
+        let endsY = { (y: CGFloat) in yGrid.contains { abs($0 - y) <= slack } }
+        let endsX = { (x: CGFloat) in xGrid.contains { abs($0 - x) <= slack } }
         let onY = { (y: CGFloat) in yGrid.contains { near($0, y) } }
         let onX = { (x: CGFloat) in xGrid.contains { near($0, x) } }
 
         var newMinY = f.minY, newMaxY = f.maxY
-        if onY(f.minY) && onY(f.maxY) && onX(f.minX) && onX(f.maxX) && f.height >= H / 2 - 2 {
+        if onY(f.minY) && endsY(f.maxY) && onX(f.minX) && endsX(f.maxX) && f.height >= H / 2 - slack {
             // Tiled / zoomed window (full, halves, quarters): re-tile into the area above the mirror Dock.
             let k = (H - z.reserve) / H
             newMinY = z.top + (f.minY - z.top) * k
-            newMaxY = z.top + (f.maxY - z.top) * k
-        } else if near(f.maxY, z.bottom) && f.minY < z.dockTop - 80 {
-            // Window stretched to the screen bottom (e.g. resized down): stop it at the Dock.
+            let line = yGrid.min { abs($0 - f.maxY) < abs($1 - f.maxY) }!
+            newMaxY = z.top + (line - z.top) * k
+        } else if f.maxY > z.dockTop + 1.5 && f.maxY <= z.bottom + slack && f.minY < z.dockTop - 80
+                    && (resized || near(f.maxY, z.bottom) || f.height >= H * 0.45) {
+            // Bottom edge is behind the Dock: stop it at the Dock. Small windows that were merely dragged
+            // there are left alone, as with the real Dock.
             newMaxY = z.dockTop
         } else { return }
 
         guard abs(newMinY - f.minY) > 0.5 || abs(newMaxY - f.maxY) > 0.5 else { return }
-        var np = CGPoint(x: f.minX, y: round(newMinY)), ns = CGSize(width: f.width, height: round(newMaxY) - round(newMinY))
+        var np = CGPoint(x: f.minX, y: round(newMinY))
         if let pv = AXValueCreate(.cgPoint, &np), abs(np.y - f.minY) > 0.5 {
             AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
         }
-        if let sv = AXValueCreate(.cgSize, &ns) { AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv) }
+        let limit = round(newMaxY), height = limit - np.y
+        setHeight(w, f.width, height)
+        // Only edges at the Dock need checking; a top half ending mid-screen is clear either way.
+        if limit >= z.dockTop - 1.5 { settle(w, zone: z, asked: height, triesLeft: 3) }
+    }
+
+    /// Apps may round the requested height up or refuse it (minimum size). Ask for less, then move the window up.
+    private func settle(_ w: AXUIElement, zone z: Zone, asked: CGFloat, triesLeft: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.active, NSEvent.pressedMouseButtons == 0, let f = self.frame(of: w),
+                  f.midX >= z.bounds.minX, f.midX < z.bounds.maxX else { return }
+            let over = f.maxY - z.dockTop
+            guard over > 1.5, f.maxY <= z.bottom + z.reserve else { return }
+            if triesLeft > 0 {
+                let next = asked - over - 8
+                self.setHeight(w, f.width, next)
+                self.settle(w, zone: z, asked: next, triesLeft: triesLeft - 1)
+            } else {
+                var np = CGPoint(x: f.minX, y: max(z.top, f.minY - ceil(over)))
+                if np.y < f.minY - 0.5, let pv = AXValueCreate(.cgPoint, &np) {
+                    AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+                }
+            }
+        }
     }
 }
 
